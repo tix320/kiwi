@@ -1,20 +1,24 @@
 # Kiwi
 
-**Kiwi** is a lightweight Java reactive streams library. It provides publishers, observables, subscribers, transformation operators, and mutable observable properties for small event-driven flows.
-
-Kiwi is published as `com.github.tix320:kiwi` and uses the JPMS module name `com.github.tix.kiwi`.
+Kiwi is a Java library for working with asynchronous events and changing application state. A `Publisher<T>` produces values. Its `Observable<T>` lets callers transform and subscribe to those values without exposing the publisher.
 
 ## Installation
 
-### Gradle
+Use **Java 26 or later**. Add the dependency from [Maven Central](https://repo.maven.apache.org/maven2/com/github/tix320/kiwi/3.0.0/) with either Gradle or Maven.
+
+**Gradle** (Groovy DSL)
 
 ```groovy
+repositories {
+    mavenCentral()
+}
+
 dependencies {
-    implementation 'com.github.tix320:kiwi:2.4.0'
+    implementation 'com.github.tix320:kiwi:3.0.0'
 }
 ```
 
-### Maven
+**Maven**
 
 ```xml
 <dependency>
@@ -24,213 +28,154 @@ dependencies {
 </dependency>
 ```
 
-### Java Modules
+## Transform a stream
+
+Save this as `src/main/java/example/KiwiDemo.java` and run `example.KiwiDemo`. It doubles each number, keeps results above 10 and prints `[16, 24]`.
 
 ```java
-module your.module {
+package example;
+
+import com.github.tix320.kiwi.observable.Observable;
+import java.time.Duration;
+
+public class KiwiDemo {
+    public static void main(String[] args) {
+        var results = Observable.of(4, 8, 12)
+                .map(value -> value * 2)
+                .filter(value -> value > 10)
+                .toList()
+                .get(Duration.ofSeconds(5));
+
+        System.out.println(results);
+    }
+}
+```
+
+`Observable.of(...)` creates a finite source. `toList()` emits a single list when the source completes. For a live stream, subscribe to individual items or use `take(n)` to limit the number of items you collect.
+
+## Choose a publisher
+
+Use `publisher.asObservable()` to expose the read side of a publisher.
+
+| Factory | What a new subscriber receives |
+| --- | --- |
+| `Publisher.simple()` | New items published after it subscribes. |
+| `Publisher.single(initialValue)` | The current value, followed by updates. Use `single()` to start without a value. |
+| `Publisher.mono()` | One value, even if it was published before subscription. Publishing that value completes the publisher. |
+| `Publisher.buffered(size)` | Up to `size` recent items, then new items. Use `buffered()` only when you can retain the full history. |
+
+Publish non-null values with `publish(item)`. Use `complete()` for normal completion or `abort(error)` to signal a source failure. A closed publisher rejects further publications.
+
+## Subscribe and control demand
+
+For simple consumption, use `observable.subscribe(System.out::println)`. To handle lifecycle callbacks, extend `FlexibleSubscriber<T>`, which requests unbounded demand by default.
+
+For manual demand, extend `Subscriber<T>`. In `DemandDemo.java`, the subscriber requests one item at a time and prints `1`, `2` and `3` on separate lines. The main thread waits for completion because delivery is asynchronous.
+
+```java
+package example;
+
+import com.github.tix320.kiwi.observable.Completion;
+import com.github.tix320.kiwi.observable.Subscriber;
+import com.github.tix320.kiwi.observable.Subscription;
+import com.github.tix320.kiwi.publisher.Publisher;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+public class DemandDemo {
+    public static void main(String[] args) throws Exception {
+        var source = Publisher.<Integer>simple();
+        var done = new CompletableFuture<Void>();
+
+        source.asObservable().subscribe(new Subscriber<Integer>() {
+            @Override
+            protected void onSubscribe(Subscription subscription) {
+                subscription.request(1);
+            }
+
+            @Override
+            protected void onNext(Integer item) {
+                System.out.println(item);
+                subscription().request(1);
+            }
+
+            @Override
+            protected void onError(Throwable error) {
+                done.completeExceptionally(error);
+            }
+
+            @Override
+            protected void onComplete(Completion completion) {
+                done.complete(null);
+            }
+        });
+
+        source.publish(1);
+        source.publish(2);
+        source.publish(3);
+        source.complete();
+        done.get(5, TimeUnit.SECONDS);
+    }
+}
+```
+
+- `onSubscribe` runs synchronously before `subscribe` returns. Each subscriber instance accepts one subscription.
+- Call `subscription().cancel()` to stop receiving items. A callback already in progress may finish.
+- An explicit source failure ends the stream through `onError`. The scheduler reports exceptions from callbacks and operator functions separately, and later signals can still arrive.
+
+See the [behavioral contracts](MANIFEST.md) for ordering, demand, cancellation and failure handling.
+
+## Operators and waiting
+
+| Goal | API |
+| --- | --- |
+| Transform or inspect values | `map`, `filter`, `peek` |
+| Select part of a stream | `skip`, `take`, `takeWhile`, `takeUntil` |
+| Take only the first item | `toMono()` |
+| Collect a completed stream | `toList`, `toMap`, `join` |
+| Forward values from multiple sources | `Observable.merge(first, second)` |
+| Pair successive values from two sources | `Observable.zip(first, second)` |
+| Combine the latest values whenever either source changes, once both have emitted | `Observable.combineLatest(first, second)` |
+
+Use `get(Duration)` to wait for one value or `await(Duration)` to wait for completion. Both block the calling thread. The no-argument variants are deprecated.
+
+## Observable properties
+
+A property exposes its current value with `getValue()` and a stream of changes with `asObservable()`. This example, `PropertyDemo.java`, updates two properties and prints `Grace Hopper`.
+
+```java
+package example;
+
+import com.github.tix320.kiwi.property.Property;
+
+public class PropertyDemo {
+    public static void main(String[] args) {
+        var first = Property.forObject("Ada");
+        var last = Property.forObject("Lovelace");
+
+        Property.updateAtomic(first, last, () -> {
+            first.setValue("Grace");
+            last.setValue("Hopper");
+        });
+
+        System.out.println(first.getValue() + " " + last.getValue());
+    }
+}
+```
+
+`Property.updateAtomic(...)` batches notifications until the properties are unfrozen. If the action fails, changes already made remain in place. Other factories include `forState`, `forList`, `forSet`, `forMap` and `forBiMap`.
+
+## Java modules and scheduling
+
+For JPMS applications, put this descriptor in `src/main/java/module-info.java`.
+
+```java
+module demo.kiwi {
     requires com.github.tix.kiwi;
 }
 ```
 
-## What Is Included
-
-- `observable`: observable streams, subscribers, subscriptions, and stream operators.
-- `publisher`: publishers for producing stream values.
-- `property`: observable mutable values and collection-backed properties.
-
-## Publishers And Observables
-
-A `Publisher<T>` produces values. An `Observable<T>` is the read side that subscribers consume.
-
-```java
-Publisher<Integer> publisher = Publisher.simple();
-Observable<Integer> observable = publisher.asObservable();
-
-observable
-    .map(value -> value * 2)
-    .filter(value -> value > 10)
-    .subscribe(System.out::println);
-
-publisher.publish(4);
-publisher.publish(8);
-publisher.complete();
-```
-
-Published items must be non-null. Use a null-object value when a stream needs to represent absence.
-
-## Publisher Types
-
-```java
-Publisher<String> simple = Publisher.simple();
-Publisher<String> single = Publisher.single("initial");
-Publisher<String> mono = Publisher.mono();
-Publisher<String> buffered = Publisher.buffered(10);
-```
-
-- `simple()`: publishes new values only to current subscribers.
-- `single(initialValue)`: keeps the last value and sends it to new subscribers.
-- `mono()`: publishes one value.
-- `buffered(size)`: replays buffered values to new subscribers.
-
-## Subscribing
-
-For simple value handling, subscribe with a `Consumer`.
-
-```java
-observable.subscribe(item -> {
-    System.out.println(item);
-});
-```
-
-Use `FlexibleSubscriber<T>` when you need lifecycle callbacks.
-
-```java
-observable.subscribe(new FlexibleSubscriber<>() {
-    @Override
-    public void onNext(String item) {
-        if (item.equals("stop")) {
-            subscription().cancel();
-        }
-    }
-
-    @Override
-    protected void onError(Throwable error) {
-        error.printStackTrace();
-    }
-
-    @Override
-    public void onComplete(Completion completion) {
-        System.out.println(completion);
-    }
-});
-```
-
-`FlexibleSubscriber` requests values automatically. For manual demand control, extend `Subscriber<T>` directly and request items from `onSubscribe`.
-
-```java
-observable.subscribe(new Subscriber<>() {
-    @Override
-    protected void onSubscribe(Subscription subscription) {
-        subscription.request(1);
-    }
-
-    @Override
-    protected void onNext(String item) {
-        System.out.println(item);
-        subscription().request(1);
-    }
-
-    @Override
-    protected void onError(Throwable error) {
-        error.printStackTrace();
-    }
-
-    @Override
-    protected void onComplete(Completion completion) {
-        System.out.println(completion);
-    }
-});
-```
-
-`onError` receives explicit source failures and is terminal. Exceptions thrown
-by subscriber callbacks or operator functions are reported separately as
-callback failures and do not terminate the stream.
-
-## Operators
-
-Kiwi observables support common single-stream operators:
-
-```java
-Observable<String> names = users
-    .filter(User::active)
-    .map(User::name)
-    .take(5)
-    .peek(name -> audit(name));
-```
-
-Available operators include:
-
-- `map(...)`
-- `filter(...)`
-- `peek(...)`
-- `take(count)`
-- `skip(count)`
-- `takeWhile(...)`
-- `takeUntil(...)`
-- `toMono()`
-
-## Collecting
-
-Collection operators emit their result when the source completes.
-
-```java
-Observable<List<String>> list = names.toList();
-Observable<Map<String, User>> byName = users.toMap(User::name, user -> user);
-Observable<String> joined = names.join(name -> name, ", ");
-```
-
-## Combining Streams
-
-```java
-Observable<Integer> merged = Observable.merge(first, second);
-Observable<Tuple<String, Integer>> zipped = Observable.zip(names, ages);
-Observable<Tuple<String, Status>> latest = Observable.combineLatest(names, statuses);
-```
-
-- `merge(...)` publishes values from all sources.
-- `zip(...)` waits for one value from each source and publishes grouped values.
-- `combineLatest(...)` publishes the latest values together after each source has produced at least one value.
-
-## Waiting For Values
-
-Kiwi has blocking helpers for edge cases where a synchronous wait is useful.
-
-```java
-Integer value = observable.get(Duration.ofSeconds(5));
-
-observable
-    .take(3)
-    .await(Duration.ofSeconds(5));
-```
-
-Prefer timeout-based methods. The no-timeout `await()` and `get()` methods are deprecated because blocking indefinitely can cause deadlocks.
-
-## Properties
-
-Properties are observable values.
-
-```java
-ObjectProperty<String> name = Property.forObject("initial");
-
-name.asObservable().subscribe(System.out::println);
-name.setValue("updated");
-```
-
-Factory methods are available for common value types:
-
-```java
-ObjectProperty<String> object = Property.forObject();
-StateProperty<State> state = Property.forState(State.NEW);
-ListProperty<String> list = Property.forList(new ArrayList<>());
-SetProperty<String> set = Property.forSet(new HashSet<>());
-MapProperty<String, Integer> map = Property.forMap(new HashMap<>());
-BiMapProperty<String, Integer> biMap = Property.forBiMap(new BiConcurrentHashMap<>());
-```
-
-Use `Property.updateAtomic(...)` to update several freezeable properties as one operation.
-
-```java
-Property.updateAtomic(firstProperty, secondProperty, () -> {
-    firstProperty.setValue("first");
-    secondProperty.setValue("second");
-});
-```
-
-## Scheduler Customization
-
-Kiwi uses its own scheduler internally. Most users should not interact with it directly.
-
-For advanced integration cases, such as routing Kiwi work through an application-owned executor, replace the scheduler with `KiwiSchedulerHolder.changeTo(...)`.
+Kiwi supplies a default scheduler. Applications that need to control execution can provide a `Scheduler` with `KiwiSchedulerHolder.changeTo(scheduler)`. Both types are in `com.github.tix320.kiwi.observable.scheduler`.
 
 ## Versioning
 
@@ -238,8 +183,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## License
 
-**Kiwi** is released under the [Apache License, Version 2.0](LICENSE).
+Kiwi is released under the [Apache License, Version 2.0](LICENSE).
 
-## Contact
+## Author
 
-- **Author**: [tix320](https://github.com/tix320)
+Created by [tix320](https://github.com/tix320)
